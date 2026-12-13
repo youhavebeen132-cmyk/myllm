@@ -249,7 +249,8 @@ def run(kind, vocab, train, val, initial):
     with torch.no_grad():
         for x,y in val: total += float(loss_fn(model,x,y).item())
     return {'method':kind,'seconds':seconds,'val_loss':total/len(val),
-            'tokens_per_sec':seen/seconds,'search_evaluations':getattr(opt,'search_count',0),\n            'search_checks':getattr(opt,'check_count',0)}
+            'tokens_per_sec':seen/seconds,'search_evaluations':getattr(opt,'search_count',0),
+            'search_checks':getattr(opt,'check_count',0)}
 
 
 def main():
