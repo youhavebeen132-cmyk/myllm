@@ -58,6 +58,57 @@ def fib_search(score, lo=0.75, hi=1.25, rounds=FIB_STEPS):
             y1 = score(x1); candidates.append((x1, y1))
     return min(candidates, key=lambda z:z[1])[0]
 
+def recursive_triangle_scales(levels, start_level=0):
+    """Return length scales created by repeated 45-degree angle bisection.
+
+    Each bisection reduces a child triangle's leg by 1/sqrt(2).
+    The second triangle set starts one level deeper, giving a staggered scale set.
+    """
+    return [(1.0 / math.sqrt(2.0)) ** (level + start_level)
+            for level in range(levels + 1)]
+
+
+def combined_fibonacci_triangle_search(score, lo, hi, rounds=FIB_STEPS):
+    """Search using two Fibonacci sequences and two recursive-triangle scale sets.
+
+    Fibonacci set A starts (0, 1); set B starts (1, 2).
+    Triangle set A starts at level 0; set B starts at level 1.
+    All four sets are combined into one candidate pool. The lowest-loss
+    candidate wins, with alpha=1 included as the safe baseline.
+    """
+    fib_sets = [
+        fibonacci(rounds + 3),
+        fibonacci(rounds + 3),  # second set is shifted below using its own seed
+    ]
+    # Build the second Fibonacci sequence with starting values 1 and 2.
+    a, b = 1, 2
+    fib_b = [a, b]
+    for _ in range(rounds + 2):
+        a, b = b, a + b
+        fib_b.append(a)
+    fib_sets[1] = fib_b
+
+    triangle_sets = [
+        recursive_triangle_scales(rounds + 1, start_level=0),
+        recursive_triangle_scales(rounds + 1, start_level=1),
+    ]
+
+    candidates = {1.0}
+    for fib_values in fib_sets:
+        denominator = max(fib_values[-1], 1)
+        ratios = [value / denominator for value in fib_values[:-1]]
+        for scales in triangle_sets:
+            for ratio in ratios:
+                # Map each Fibonacci ratio to a signed offset, then shrink it
+                # according to a recursive-triangle scale.
+                offset = (2.0 * ratio - 1.0) * (hi - lo) / 2.0
+                for scale in scales:
+                    alpha = min(hi, max(lo, 1.0 + offset * scale))
+                    candidates.add(alpha)
+
+    scored = [(alpha, score(alpha)) for alpha in sorted(candidates)]
+    return min(scored, key=lambda item: item[1])[0]
+
 
 class StandardBlock(nn.Module):
     def __init__(self, width=32, heads=4):
@@ -238,7 +289,7 @@ class AdaptiveHROGOptimizer:
                 self.search_count += 1
                 return float(eval_loss().item())
 
-            proposed = fib_search(score, lo=lo, hi=hi, rounds=FIB_STEPS)
+            proposed = combined_fibonacci_triangle_search(score, lo=lo, hi=hi, rounds=FIB_STEPS)
             proposed_loss = score(proposed)
             # Only retain a searched multiplier if it beats the ordinary
             # alpha=1 update by more than a tiny numerical tolerance.
@@ -317,7 +368,7 @@ def main():
     print('\nInterpretation: compare geometric_adamw vs geometric_hrgo to isolate optimizer; '
           'compare standard_adamw vs geometric_adamw to isolate architecture.')
     print('This is a tiny synthetic character model; results do not establish LLM-scale gains.')
-    print('H-RGO searches attention and feed-forward multipliers separately; shared parameters use alpha=1.')
+    print('H-RGO combines two Fibonacci sequences and two recursive-triangle scale sets into one candidate search; attention and feed-forward groups are still tuned separately, while shared parameters use alpha=1.')
 
 
 if __name__=='__main__': main()
