@@ -338,37 +338,94 @@ def run(kind, vocab, train, val, initial):
 
 
 def main():
+    global STEPS
+
+    # Benchmark Set 1: short run. This checks startup speed and early learning.
+    # Benchmark Set 2: longer run. This checks whether the result holds over
+    # more optimizer updates instead of only looking good in a short test.
+    benchmark_sets = [
+        {"name": "SET 1 - SHORT", "steps": 100},
+        {"name": "SET 2 - LONG", "steps": 300},
+    ]
+
     vocab, tr, va = dataset()
-    all_results=[]
-    for seed in SEEDS:
-        seed_all(seed)
-        train=batches(tr,STEPS,seed+100); valid=batches(va,12,seed+200)
-        # Same random starting weights for all variants within each seed.
-        seed_all(seed+300); template=CharTransformer(vocab, geometric=False).to(DEVICE)
-        base=copy.deepcopy(template.state_dict()); del template
-        # The geometric model has two extra gates. All shared weights start
-        # identically, and both gates start near 0.88.
-        seed_all(seed+300); geo_template=CharTransformer(vocab, geometric=True).to(DEVICE)
-        geo_state=geo_template.state_dict()
-        for k,v in base.items():
-            if k in geo_state and geo_state[k].shape==v.shape: geo_state[k].copy_(v)
-        geo_base=copy.deepcopy(geo_state); del geo_template
-        for kind in ('standard_adamw','geometric_adamw','geometric_hrgo'):
-            init = base if kind=='standard_adamw' else geo_base
-            result=run(kind,vocab,train,valid,init); result['seed']=seed
-            all_results.append(result)
-            print(f"seed={seed} {kind:18s} time={result['seconds']:.3f}s val={result['val_loss']:.5f} tok/s={result['tokens_per_sec']:.0f} searches={result['search_evaluations']} accepted={result['accepted_searches']} checks={result['search_checks']}", flush=True)
-    print('\nAVERAGES ACROSS SEEDS')
-    for kind in ('standard_adamw','geometric_adamw','geometric_hrgo'):
-        rows=[r for r in all_results if r['method']==kind]
-        print(f"{kind:18s} time={statistics.mean(r['seconds'] for r in rows):.3f}s "
-              f"val={statistics.mean(r['val_loss'] for r in rows):.5f} "
-              f"tok/s={statistics.mean(r['tokens_per_sec'] for r in rows):.0f} "
-              f"searches={statistics.mean(r['search_evaluations'] for r in rows):.1f} accepted={statistics.mean(r['accepted_searches'] for r in rows):.1f} checks={statistics.mean(r['search_checks'] for r in rows):.1f}")
-    print('\nInterpretation: compare geometric_adamw vs geometric_hrgo to isolate optimizer; '
-          'compare standard_adamw vs geometric_adamw to isolate architecture.')
-    print('This is a tiny synthetic character model; results do not establish LLM-scale gains.')
-    print('H-RGO combines two Fibonacci sequences and two recursive-triangle scale sets into one candidate search; attention and feed-forward groups are still tuned separately, while shared parameters use alpha=1.')
+    methods = ('standard_adamw', 'geometric_adamw', 'geometric_hrgo')
+
+    for suite in benchmark_sets:
+        STEPS = suite["steps"]
+        print(f"\\n{'=' * 72}\\n{suite['name']} | steps={STEPS} | device={DEVICE}\\n{'=' * 72}", flush=True)
+        suite_results = []
+
+        for seed in SEEDS:
+            seed_all(seed)
+            train = batches(tr, STEPS, seed + 100)
+            valid = batches(va, 12, seed + 200)
+
+            # Give all three methods the same starting weights for this seed.
+            seed_all(seed + 300)
+            template = CharTransformer(vocab, geometric=False).to(DEVICE)
+            base = copy.deepcopy(template.state_dict())
+            del template
+
+            # The geometric model has two extra gates. Copy every matching
+            # shared tensor so architecture comparisons start fairly.
+            seed_all(seed + 300)
+            geo_template = CharTransformer(vocab, geometric=True).to(DEVICE)
+            geo_state = geo_template.state_dict()
+            for key, value in base.items():
+                if key in geo_state and geo_state[key].shape == value.shape:
+                    geo_state[key].copy_(value)
+            geo_base = copy.deepcopy(geo_state)
+            del geo_template
+
+            for kind in methods:
+                initial = base if kind == 'standard_adamw' else geo_base
+                result = run(kind, vocab, train, valid, initial)
+                result['seed'] = seed
+                result['benchmark_set'] = suite["name"]
+                suite_results.append(result)
+                print(
+                    f"seed={seed} {kind:18s} "
+                    f"time={result['seconds']:.3f}s "
+                    f"val={result['val_loss']:.5f} "
+                    f"tok/s={result['tokens_per_sec']:.0f} "
+                    f"searches={result['search_evaluations']} "
+                    f"accepted={result['accepted_searches']} "
+                    f"checks={result['search_checks']}",
+                    flush=True
+                )
+
+        print(f"\\n{suite['name']} AVERAGES ACROSS SEEDS")
+        for kind in methods:
+            rows = [row for row in suite_results if row['method'] == kind]
+            print(
+                f"{kind:18s} "
+                f"time={statistics.mean(r['seconds'] for r in rows):.3f}s "
+                f"val={statistics.mean(r['val_loss'] for r in rows):.5f} "
+                f"tok/s={statistics.mean(r['tokens_per_sec'] for r in rows):.0f} "
+                f"searches={statistics.mean(r['search_evaluations'] for r in rows):.1f} "
+                f"accepted={statistics.mean(r['accepted_searches'] for r in rows):.1f} "
+                f"checks={statistics.mean(r['search_checks'] for r in rows):.1f}"
+            )
+
+        # Compare H-RGO with geometric AdamW to isolate optimizer changes.
+        avg = {
+            kind: statistics.mean(
+                r['seconds'] for r in suite_results if r['method'] == kind
+            )
+            for kind in methods
+        }
+        hro_vs_adam = (avg['geometric_hrgo'] / avg['geometric_adamw'] - 1.0) * 100.0
+        print(f"\\nH-RGO time difference vs geometric AdamW: {hro_vs_adam:+.2f}%")
+        print(
+            "Interpretation: geometric_adamw vs geometric_hrgo isolates the "
+            "optimizer; standard_adamw vs geometric_adamw compares the residual-gate architecture."
+        )
+
+    print("\\nIMPORTANT: These are two benchmark sets on the same small synthetic character dataset.")
+    print("Set 1 measures short-run behavior; Set 2 measures longer-run behavior.")
+    print("They are not a real-world LLM benchmark and do not establish LLM-scale speed or quality gains.")
+    print("H-RGO combines two Fibonacci sequences and two recursive-triangle scale sets into one candidate search.")
 
 
 if __name__=='__main__': main()
