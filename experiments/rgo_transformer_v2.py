@@ -210,10 +210,16 @@ class AdaptiveHROGOptimizer:
                 should_search = gain < PLATEAU_THRESHOLD
             self.checkpoint_ema = self.loss_ema
 
-        originals = [p.detach().clone() for p in self.params]
         if not should_search:
-            apply_from(originals, {"attention": 1.0, "feedforward": 1.0, "shared": 1.0})
+            # Fast path: update directly without cloning parameter snapshots.
+            for p, direction in zip(self.params, dirs):
+                p.mul_(1 - LR * WD)
+                if direction is not None:
+                    p.add_(direction, alpha=-LR)
             return
+
+        # Snapshot weights only when a search is actually needed.
+        originals = [p.detach().clone() for p in self.params]
 
         # Start from the same weights and compare every candidate on one fixed
         # probe batch. This avoids comparing candidates on changing minibatches.
