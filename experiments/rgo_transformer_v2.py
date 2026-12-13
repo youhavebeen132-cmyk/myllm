@@ -321,3 +321,5 @@ def main():
 
 
 if __name__=='__main__': main()
+
+# Benchmark runner: invoked by .github/workflows/rgo-benchmark.yml
