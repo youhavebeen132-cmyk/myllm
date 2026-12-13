@@ -1,0 +1,288 @@
+"""Adaptive RGO-aware Transformer experiment (beginner-friendly prototype).
+
+Compares:
+  1) Standard Transformer + AdamW
+  2) Geometric-residual Transformer + AdamW
+  3) Geometric-residual Transformer + Fibonacci H-RGO
+
+This is a tiny character-level research test, NOT a production LLM benchmark.
+"""
+import copy, math, time, statistics
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+BLOCK = 32
+BATCH = 8
+STEPS = 100
+LR = 3e-4
+WD = 0.01
+CHECK_EVERY = 25   # Check whether progress is slowing every 25 steps.
+FIB_STEPS = 2       # Keep each search inexpensive.
+PLATEAU_THRESHOLD = 0.005  # Search only if loss improves by less than 0.5%.
+SEEDS = [11, 22, 33]
+
+
+def seed_all(seed):
+    torch.manual_seed(seed)
+    if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
+
+
+def fibonacci(n):
+    a, b = 0, 1
+    out = [a, b]
+    for _ in range(n):
+        a, b = b, a + b
+        out.append(b)
+    return out
+
+
+def fib_search(score, lo=0.75, hi=1.25, rounds=FIB_STEPS):
+    """Find a low-loss multiplier using Fibonacci interval narrowing."""
+    fib = fibonacci(rounds + 2)
+    n = rounds + 2
+    x1 = lo + fib[n-2] / fib[n] * (hi-lo)
+    x2 = lo + fib[n-1] / fib[n] * (hi-lo)
+    y1, y2 = score(x1), score(x2)
+    candidates = [(1.0, score(1.0)), (x1, y1), (x2, y2)]
+    for k in range(1, rounds + 1):
+        rem = n-k
+        if y1 > y2:
+            lo, x1, y1 = x1, x2, y2
+            x2 = lo + fib[rem-1] / fib[rem] * (hi-lo)
+            y2 = score(x2); candidates.append((x2, y2))
+        else:
+            hi, x2, y2 = x2, x1, y1
+            x1 = lo + fib[rem-2] / fib[rem] * (hi-lo)
+            y1 = score(x1); candidates.append((x1, y1))
+    return min(candidates, key=lambda z:z[1])[0]
+
+
+class StandardBlock(nn.Module):
+    def __init__(self, width=32, heads=4):
+        super().__init__()
+        self.n1 = nn.LayerNorm(width)
+        self.attn = nn.MultiheadAttention(width, heads, dropout=0.0, batch_first=True)
+        self.n2 = nn.LayerNorm(width)
+        self.ff = nn.Sequential(nn.Linear(width, 64), nn.GELU(), nn.Linear(64, width))
+    def forward(self, x, mask):
+        q = self.n1(x)
+        a, _ = self.attn(q, q, q, attn_mask=mask, need_weights=False)
+        x = x + a
+        x = x + self.ff(self.n2(x))
+        return x
+
+
+class GeometricBlock(nn.Module):
+    """Transformer block with trainable gates on both residual branches.
+
+    Gates start near 0.88 (sigmoid(2)). This preserves most of the usual
+    residual signal at initialization while allowing the network to learn how
+    much attention and feed-forward information to mix into the residual stream.
+    H-RGO can tune the update size for these gates and all other weights.
+    """
+    def __init__(self, width=32, heads=4):
+        super().__init__()
+        self.n1 = nn.LayerNorm(width)
+        self.attn = nn.MultiheadAttention(width, heads, dropout=0.0, batch_first=True)
+        self.n2 = nn.LayerNorm(width)
+        self.ff = nn.Sequential(nn.Linear(width, 64), nn.GELU(), nn.Linear(64, width))
+        self.attn_gate = nn.Parameter(torch.tensor(2.0))
+        self.ff_gate = nn.Parameter(torch.tensor(2.0))
+    def forward(self, x, mask):
+        q = self.n1(x)
+        a, _ = self.attn(q, q, q, attn_mask=mask, need_weights=False)
+        x = x + torch.sigmoid(self.attn_gate) * a
+        x = x + torch.sigmoid(self.ff_gate) * self.ff(self.n2(x))
+        return x
+
+
+class CharTransformer(nn.Module):
+    def __init__(self, vocab, geometric=False):
+        super().__init__()
+        width = 32
+        self.tok = nn.Embedding(vocab, width)
+        self.pos = nn.Embedding(BLOCK, width)
+        block = GeometricBlock if geometric else StandardBlock
+        self.blocks = nn.ModuleList([block(width, 4)])
+        self.norm = nn.LayerNorm(width)
+        self.head = nn.Linear(width, vocab)
+    def forward(self, ids):
+        b, t = ids.shape
+        p = torch.arange(t, device=ids.device)
+        x = self.tok(ids) + self.pos(p)[None, :, :]
+        # True entries hide future positions (causal language modelling).
+        mask = torch.triu(torch.ones(t, t, device=ids.device, dtype=torch.bool), diagonal=1)
+        for block in self.blocks: x = block(x, mask)
+        return self.head(self.norm(x))
+
+
+def dataset():
+    text = ("the quick brown fox jumps over the lazy dog. "
+            "machine learning finds patterns in data. "
+            "a language model predicts the next character. "
+            "recursive triangles divide a shape into smaller shapes. "
+            "the fibonacci sequence adds the previous two numbers. ") * 500
+    alphabet = sorted(set(text)); mapping = {c:i for i,c in enumerate(alphabet)}
+    ids = torch.tensor([mapping[c] for c in text], dtype=torch.long)
+    cut = int(.9*len(ids))
+    return len(alphabet), ids[:cut], ids[cut:]
+
+
+def batches(data, count, seed):
+    g = torch.Generator().manual_seed(seed); out=[]
+    for _ in range(count):
+        starts = torch.randint(0, len(data)-BLOCK-1, (BATCH,), generator=g).tolist()
+        x = torch.stack([data[s:s+BLOCK] for s in starts]).to(DEVICE)
+        y = torch.stack([data[s+1:s+BLOCK+1] for s in starts]).to(DEVICE)
+        out.append((x,y))
+    return out
+
+
+def loss_fn(model, x, y):
+    z = model(x)
+    return F.cross_entropy(z.reshape(-1,z.size(-1)), y.reshape(-1))
+
+
+class AdaptiveHROGOptimizer:
+    """Adam-like updates plus Fibonacci search only when training plateaus.
+
+    Fast path: normal Adam-like update, with no weight snapshots or extra
+    forward passes. At checkpoints, the optimizer checks its smoothed loss.
+    It searches only when recent progress has become small.
+    """
+    def __init__(self, model):
+        self.params = [p for p in model.parameters() if p.requires_grad]
+        self.m = [torch.zeros_like(p) for p in self.params]
+        self.v = [torch.zeros_like(p) for p in self.params]
+        self.t = 0
+        self.search_count = 0
+        self.check_count = 0
+        self.last_alpha = 1.0
+        self.loss_ema = None
+        self.checkpoint_ema = None
+
+    @torch.no_grad()
+    def step(self, eval_loss, current_loss):
+        self.t += 1
+        raw_loss = float(current_loss)
+        if self.loss_ema is None:
+            self.loss_ema = raw_loss
+        else:
+            self.loss_ema = 0.9 * self.loss_ema + 0.1 * raw_loss
+
+        dirs = []
+        for i, p in enumerate(self.params):
+            g = p.grad
+            if g is None:
+                dirs.append(None)
+                continue
+            self.m[i].mul_(0.9).add_(g, alpha=0.1)
+            self.v[i].mul_(0.999).addcmul_(g, g, value=0.001)
+            m_hat = self.m[i] / (1 - 0.9 ** self.t)
+            v_hat = self.v[i] / (1 - 0.999 ** self.t)
+            dirs.append(m_hat / (v_hat.sqrt() + 1e-8))
+
+        def apply_from_current(alpha):
+            for p, d in zip(self.params, dirs):
+                p.mul_(1 - LR * WD)
+                if d is not None:
+                    p.add_(d, alpha=-LR * alpha)
+
+        # Decide whether the training curve is flattening.
+        should_search = False
+        if self.t % CHECK_EVERY == 0:
+            self.check_count += 1
+            if self.checkpoint_ema is not None:
+                relative_gain = (self.checkpoint_ema - self.loss_ema) / max(abs(self.checkpoint_ema), 1e-8)
+                should_search = relative_gain < PLATEAU_THRESHOLD
+            self.checkpoint_ema = self.loss_ema
+
+        # No search: just perform the normal low-overhead update.
+        if not should_search:
+            apply_from_current(1.0)
+            self.last_alpha = 1.0
+            return
+
+        # Search candidates from identical starting weights.
+        originals = [p.detach().clone() for p in self.params]
+
+        def apply_candidate(alpha):
+            for p, original, d in zip(self.params, originals, dirs):
+                p.copy_(original)
+                p.mul_(1 - LR * WD)
+                if d is not None:
+                    p.add_(d, alpha=-LR * alpha)
+
+        def score(alpha):
+            apply_candidate(alpha)
+            self.search_count += 1
+            return float(eval_loss().item())
+
+        alpha = fib_search(score, lo=0.80, hi=1.20, rounds=FIB_STEPS)
+        apply_candidate(alpha)
+        self.last_alpha = alpha
+
+
+def run(kind, vocab, train, val, initial):
+    geometric = kind != 'standard_adamw'
+    model = CharTransformer(vocab, geometric=geometric).to(DEVICE)
+    model.load_state_dict(copy.deepcopy(initial))
+    opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WD) if kind != 'geometric_hrgo' else AdaptiveHROGOptimizer(model)
+    if DEVICE.type=='cuda': torch.cuda.synchronize()
+    start=time.perf_counter(); seen=0
+    for step,(x,y) in enumerate(train,1):
+        model.train(); model.zero_grad(set_to_none=True)
+        loss=loss_fn(model,x,y); loss.backward()
+        if kind == 'geometric_hrgo':
+            def evaluate():
+                model.eval()
+                with torch.no_grad(): v=loss_fn(model,x,y)
+                model.train(); return v
+            opt.step(evaluate, loss.detach().item())
+        else: opt.step()
+        seen += BATCH*BLOCK
+    if DEVICE.type=='cuda': torch.cuda.synchronize()
+    seconds=time.perf_counter()-start
+    model.eval(); total=0
+    with torch.no_grad():
+        for x,y in val: total += float(loss_fn(model,x,y).item())
+    return {'method':kind,'seconds':seconds,'val_loss':total/len(val),
+            'tokens_per_sec':seen/seconds,'search_evaluations':getattr(opt,'search_count',0),\n            'search_checks':getattr(opt,'check_count',0)}
+
+
+def main():
+    vocab, tr, va = dataset()
+    all_results=[]
+    for seed in SEEDS:
+        seed_all(seed)
+        train=batches(tr,STEPS,seed+100); valid=batches(va,12,seed+200)
+        # Same random starting weights for all variants within each seed.
+        seed_all(seed+300); template=CharTransformer(vocab, geometric=False).to(DEVICE)
+        base=copy.deepcopy(template.state_dict()); del template
+        # The geometric model has two extra gates. All shared weights start
+        # identically, and both gates start near 0.88.
+        seed_all(seed+300); geo_template=CharTransformer(vocab, geometric=True).to(DEVICE)
+        geo_state=geo_template.state_dict()
+        for k,v in base.items():
+            if k in geo_state and geo_state[k].shape==v.shape: geo_state[k].copy_(v)
+        geo_base=copy.deepcopy(geo_state); del geo_template
+        for kind in ('standard_adamw','geometric_adamw','geometric_hrgo'):
+            init = base if kind=='standard_adamw' else geo_base
+            result=run(kind,vocab,train,valid,init); result['seed']=seed
+            all_results.append(result)
+            print(f"seed={seed} {kind:18s} time={result['seconds']:.3f}s val={result['val_loss']:.5f} tok/s={result['tokens_per_sec']:.0f} searches={result['search_evaluations']} checks={result['search_checks']}", flush=True)
+    print('\nAVERAGES ACROSS SEEDS')
+    for kind in ('standard_adamw','geometric_adamw','geometric_hrgo'):
+        rows=[r for r in all_results if r['method']==kind]
+        print(f"{kind:18s} time={statistics.mean(r['seconds'] for r in rows):.3f}s "
+              f"val={statistics.mean(r['val_loss'] for r in rows):.5f} "
+              f"tok/s={statistics.mean(r['tokens_per_sec'] for r in rows):.0f} "
+              f"searches={statistics.mean(r['search_evaluations'] for r in rows):.1f} checks={statistics.mean(r['search_checks'] for r in rows):.1f}")
+    print('\nInterpretation: compare geometric_adamw vs geometric_hrgo to isolate optimizer; '
+          'compare standard_adamw vs geometric_adamw to isolate architecture.')
+    print('This is a tiny synthetic character model; results do not establish LLM-scale gains.')
+
+
+if __name__=='__main__': main()
