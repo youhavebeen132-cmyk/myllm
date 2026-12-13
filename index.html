@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10121b">
+  <title>CJ — Your AI space</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand"><div class="brand-mark">CJ</div><div><b>cj</b><small>your AI space</small></div></div>
+      <button class="new-room" id="newRoom">＋ New chat</button>
+      <div class="side-label">YOUR ROOMS</div>
+      <nav id="rooms" class="rooms"></nav>
+      <div class="side-bottom"><span class="online-dot"></span><span>Private on this browser</span></div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <button class="mobile-menu" id="menuBtn" aria-label="Open rooms">☰</button>
+        <div><div class="room-title" id="roomTitle">General</div><div class="room-subtitle">Chat with CJ</div></div>
+        <div class="top-actions"><span class="status-pill"><i></i> AI assistant</span></div>
+      </header>
+      <section class="conversation" id="conversation">
+        <div class="welcome" id="welcome">
+          <div class="welcome-orb">✦</div>
+          <h1>Hey, I'm CJ.</h1>
+          <p>Your thinking partner for maths, coding, ideas, and everything in between.</p>
+          <div class="suggestions">
+            <button data-prompt="Explain the 45-45-90 triangle in a simple way.">△ Explain geometry</button>
+            <button data-prompt="Help me debug a Python program step by step.">⌘ Debug my code</button>
+            <button data-prompt="Help me explore my Fibonacci Recursive Geometry optimizer idea.">↗ Explore my optimizer</button>
+          </div>
+        </div>
+        <div id="messages" class="messages"></div>
+      </section>
+      <footer class="composer-wrap">
+        <div class="composer">
+          <textarea id="prompt" rows="1" placeholder="Message CJ… (Enter to send, Shift+Enter for a new line)"></textarea>
+          <div class="composer-actions">
+            <button class="icon-btn" id="voiceBtn" title="Speak your message" aria-label="Speak">🎙</button>
+            <span class="hint" id="voiceHint">Voice input</span>
+            <button class="send-btn" id="sendBtn" aria-label="Send message">➤</button>
+          </div>
+        </div>
+        <div class="disclaimer">CJ can make mistakes. Check important information.</div>
+      </footer>
+    </main>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
