@@ -238,7 +238,7 @@ class AdaptiveHROGOptimizer:
             self.check_count += 1
             if self.checkpoint_ema is not None:
                 gain = (self.checkpoint_ema - self.loss_ema) / max(abs(self.checkpoint_ema), 1e-8)
-                should_search = (gain < PLATEAU_THRESHOLD) or (self.search_count == 0 and self.t >= 100)
+                should_search = (gain < PLATEAU_THRESHOLD) or (self.search_count == 0 and self.t >= 100 and self.t < STEPS)
             self.checkpoint_ema = self.loss_ema
             # If training is healthy, wait longer before checking again.
             self.check_interval = min(100, self.check_interval + 15) if not should_search else 25
