@@ -1,4 +1,4 @@
-name: RGO Transformer benchmark
+name: RGO Transformer benchmark # H-RGO v4 compact-search benchmark
 
 on:
   workflow_dispatch:
