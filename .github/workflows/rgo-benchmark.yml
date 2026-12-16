@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - "experiments/rgo_transformer_v3.py"
+      - "experiments/rgo_transformer_v4.py"
       - ".github/workflows/rgo-benchmark.yml"
 
 jobs:
@@ -23,15 +23,15 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - name: Compile benchmark
-        run: python -m py_compile experiments/rgo_transformer_v3.py
+        run: python -m py_compile experiments/rgo_transformer_v4.py
       - name: Run benchmark
         run: |
           mkdir -p benchmark-results
-          python -u experiments/rgo_transformer_v3.py | tee benchmark-results/rgo-v3-results.txt
+          python -u experiments/rgo_transformer_v4.py | tee benchmark-results/rgo-v4-results.txt
       - name: Upload benchmark results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rgo-v3-benchmark-results
+          name: rgo-v4-benchmark-results
           path: benchmark-results/
           if-no-files-found: ignore
